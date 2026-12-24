@@ -1,0 +1,872 @@
+<!DOCTYPE html>
+<html lang="ru" class="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <title>EyeTrack Mobile — Трекер взгляда</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Google Fonts: Inter -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        :root {
+            --sat: env(safe-area-inset-top, 0px);
+            --sab: env(safe-area-inset-bottom, 0px);
+            --sal: env(safe-area-inset-left, 0px);
+            --sar: env(safe-area-inset-right, 0px);
+        }
+
+        html, body {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            background-color: #070b14;
+            color: #f1f5f9;
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            position: fixed;
+            touch-action: none;
+            user-select: none;
+            -webkit-user-select: none;
+            -webkit-touch-callout: none;
+        }
+
+        .glass {
+            background: rgba(15, 23, 42, 0.78);
+            backdrop-filter: blur(16px);
+            -webkit-backdrop-filter: blur(16px);
+            border: 1px solid rgba(148, 163, 184, 0.16);
+        }
+
+        /* Зеркальное превью фронтальной камеры */
+        #camera-pip {
+            position: fixed;
+            top: calc(var(--sat) + 12px);
+            right: calc(var(--sar) + 12px);
+            width: 112px;
+            height: 150px;
+            border-radius: 18px;
+            overflow: hidden;
+            border: 2px solid rgba(56, 189, 248, 0.45);
+            box-shadow: 0 12px 28px rgba(0, 0, 0, 0.6), 0 0 16px rgba(14, 165, 233, 0.25);
+            z-index: 40;
+            background: #0f172a;
+            transition: transform 0.25s ease, opacity 0.25s ease, width 0.25s ease, height 0.25s ease;
+        }
+
+        #camera-pip.collapsed {
+            width: 44px;
+            height: 44px;
+            border-radius: 9999px;
+            border-color: rgba(148, 163, 184, 0.4);
+        }
+
+        #camera-pip.hidden-pip {
+            opacity: 0;
+            pointer-events: none;
+            transform: scale(0.8);
+        }
+
+        #video-feed, #face-canvas {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            transform: scaleX(-1); /* Зеркальное отображение для фронтальной камеры */
+        }
+
+        /* Неоновый маркер взгляда */
+        #gaze-dot {
+            position: fixed;
+            width: 30px;
+            height: 30px;
+            border-radius: 50%;
+            background: radial-gradient(circle, rgba(255, 255, 255, 1) 0%, rgba(251, 113, 133, 0.95) 28%, rgba(225, 29, 72, 0.65) 55%, rgba(225, 29, 72, 0) 100%);
+            box-shadow: 0 0 22px 6px rgba(244, 63, 94, 0.8), 0 0 42px 10px rgba(56, 189, 248, 0.35);
+            pointer-events: none;
+            z-index: 60;
+            transform: translate(-50%, -50%);
+            transition: opacity 0.2s ease;
+            will-change: left, top;
+        }
+
+        /* Пульсация точки калибровки */
+        @keyframes cal-pulse {
+            0% { transform: translate(-50%, -50%) scale(0.95); box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.75); }
+            70% { transform: translate(-50%, -50%) scale(1.06); box-shadow: 0 0 0 18px rgba(56, 189, 248, 0); }
+            100% { transform: translate(-50%, -50%) scale(0.95); box-shadow: 0 0 0 0 rgba(56, 189, 248, 0); }
+        }
+
+        .cal-btn {
+            position: fixed;
+            transform: translate(-50%, -50%);
+            animation: cal-pulse 1.8s infinite;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        .cal-btn:active {
+            transform: translate(-50%, -50%) scale(0.88);
+        }
+
+        /* Нижняя панель с учётом Safe Area для iPhone */
+        #bottom-bar {
+            padding-bottom: calc(var(--sab) + 10px);
+            padding-left: calc(var(--sal) + 12px);
+            padding-right: calc(var(--sar) + 12px);
+        }
+
+        /* Верхняя плашка статуса с учётом чёлки */
+        #top-status {
+            top: calc(var(--sat) + 12px);
+            left: calc(var(--sal) + 12px);
+        }
+    </style>
+</head>
+<body class="bg-[#070b14] text-slate-100">
+
+    <!-- Канвас тепловой карты (Heatmap) -->
+    <canvas id="heatmap-canvas" class="fixed inset-0 w-full h-full pointer-events-none z-20 transition-opacity duration-300 opacity-0"></canvas>
+
+    <!-- Канвас следа взгляда (Trail) -->
+    <canvas id="trail-canvas" class="fixed inset-0 w-full h-full pointer-events-none z-50"></canvas>
+
+    <!-- Неоновый маркер взгляда -->
+    <div id="gaze-dot" class="opacity-0"></div>
+
+    <!-- Верхний индикатор статуса -->
+    <div id="top-status" class="fixed z-30 glass rounded-2xl px-3.5 py-2 flex items-center gap-2.5 shadow-lg">
+        <span id="status-dot" class="w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0"></span>
+        <div class="leading-tight">
+            <div id="status-text" class="text-xs font-semibold text-white">Ожидание</div>
+            <div id="coords-text" class="text-[10px] font-mono text-sky-400">X: -- Y: --</div>
+        </div>
+    </div>
+
+    <!-- Компактное зеркальное превью камеры (сворачивается нажатием) -->
+    <div id="camera-pip" class="hidden-pip cursor-pointer" title="Нажмите, чтобы свернуть/развернуть камеру">
+        <video id="video-feed" playsinline muted autoplay></video>
+        <canvas id="face-canvas"></canvas>
+        <!-- Иконка при свёрнутом состоянии -->
+        <div id="pip-collapsed-icon" class="hidden absolute inset-0 flex items-center justify-center bg-slate-900/90 text-sky-400">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z"></path>
+            </svg>
+        </div>
+        <!-- Подпись в углу превью -->
+        <div id="pip-label" class="absolute bottom-1 left-1 right-1 text-[9px] text-center font-medium text-white/90 bg-slate-950/60 rounded-lg py-0.5 pointer-events-none">
+            Камера (тап — свернуть)
+        </div>
+    </div>
+
+    <!-- Основное игровое/тестовое поле с мишенями для проверки взгляда -->
+    <main id="test-arena" class="fixed inset-0 z-10 flex flex-col justify-between p-4 pt-24 pb-28 pointer-events-none">
+        <div class="grid grid-cols-2 gap-3">
+            <div class="glass rounded-2xl p-4 flex items-center gap-3">
+                <div class="w-9 h-9 rounded-xl bg-sky-500/20 text-sky-400 flex items-center justify-center text-lg">🎯</div>
+                <div>
+                    <div class="text-xs font-semibold text-white">Верх-лево</div>
+                    <div class="text-[10px] text-slate-400">Зона теста 1</div>
+                </div>
+            </div>
+            <div class="glass rounded-2xl p-4 flex items-center gap-3 justify-end text-right">
+                <div>
+                    <div class="text-xs font-semibold text-white">Верх-право</div>
+                    <div class="text-[10px] text-slate-400">Зона теста 2</div>
+                </div>
+                <div class="w-9 h-9 rounded-xl bg-rose-500/20 text-rose-400 flex items-center justify-center text-lg">✨</div>
+            </div>
+        </div>
+
+        <div class="flex items-center justify-center">
+            <div class="glass rounded-3xl px-6 py-5 text-center border border-sky-500/20">
+                <div class="w-12 h-12 mx-auto mb-2 rounded-full border-2 border-dashed border-sky-400/70 flex items-center justify-center">
+                    <div class="w-3 h-3 rounded-full bg-sky-400"></div>
+                </div>
+                <div class="text-sm font-bold text-white">Центральный фокус</div>
+                <div class="text-[11px] text-slate-400 mt-1">Посмотрите в углы, чтобы проверить точность</div>
+            </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3">
+            <div class="glass rounded-2xl p-4 flex items-center gap-3">
+                <div class="w-9 h-9 rounded-xl bg-emerald-500/20 text-emerald-400 flex items-center justify-center text-lg">👁️</div>
+                <div>
+                    <div class="text-xs font-semibold text-white">Низ-лево</div>
+                    <div class="text-[10px] text-slate-400">Зона теста 3</div>
+                </div>
+            </div>
+            <div class="glass rounded-2xl p-4 flex items-center gap-3 justify-end text-right">
+                <div>
+                    <div class="text-xs font-semibold text-white">Низ-право</div>
+                    <div class="text-[10px] text-slate-400">Зона теста 4</div>
+                </div>
+                <div class="w-9 h-9 rounded-xl bg-amber-500/20 text-amber-400 flex items-center justify-center text-lg">🔥</div>
+            </div>
+        </div>
+    </main>
+
+    <!-- Слой калибровки (5 точек: центр и 4 угла) -->
+    <div id="calibration-overlay" class="fixed inset-0 z-50 bg-slate-950/92 backdrop-blur-md hidden">
+        <div class="fixed left-4 right-4 glass rounded-2xl p-3.5 text-center z-50 shadow-xl" style="top: calc(var(--sat) + 12px);">
+            <div class="text-sm font-semibold text-white">
+                Калибровка <span id="cal-step-badge" class="text-sky-400 font-mono">1 / 5</span>
+            </div>
+            <div id="cal-instruction" class="text-xs text-slate-300 mt-1">
+                Смотрите прямо на синюю точку и нажмите на неё пальцем
+            </div>
+            <button id="btn-skip-cal" class="mt-2.5 px-4 py-1.5 rounded-xl bg-slate-800 text-xs font-medium text-slate-300 border border-slate-700 active:scale-95 transition">
+                Пропустить
+            </button>
+        </div>
+        <div id="calibration-points" class="relative w-full h-full"></div>
+    </div>
+
+    <!-- Нижняя мобильная панель управления с крупными кнопками под палец -->
+    <nav id="bottom-bar" class="fixed bottom-0 left-0 right-0 z-40 glass border-t border-slate-800/80 pt-2.5">
+        <div class="grid grid-cols-4 gap-2 max-w-md mx-auto">
+            <button id="btn-calibrate" disabled class="flex flex-col items-center justify-center py-2.5 px-1 rounded-2xl bg-sky-500/15 border border-sky-500/30 text-sky-300 active:scale-95 transition disabled:opacity-40">
+                <svg class="w-5 h-5 mb-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 22c5.523 0 10-4.477 10-10S17.523 2 12 2 2 6.477 2 12s4.477 10 10 10z"></path>
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 16a4 4 0 100-8 4 4 0 000 8z"></path>
+                </svg>
+                <span class="text-[11px] font-medium">Калибровка</span>
+            </button>
+
+            <button id="btn-heatmap" disabled class="flex flex-col items-center justify-center py-2.5 px-1 rounded-2xl bg-slate-800/80 border border-slate-700/70 text-slate-200 active:scale-95 transition disabled:opacity-40">
+                <svg class="w-5 h-5 mb-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17.657 18.657A8 8 0 016.343 7.343S7 9 9 10c0-2 .5-5 2.986-7C14 5 16.09 5.777 17.656 7.343A7.975 7.975 0 0120 13a7.975 7.975 0 01-2.343 5.657z"></path>
+                </svg>
+                <span class="text-[11px] font-medium">Тепловая</span>
+            </button>
+
+            <button id="btn-clear" disabled class="flex flex-col items-center justify-center py-2.5 px-1 rounded-2xl bg-slate-800/80 border border-slate-700/70 text-slate-200 active:scale-95 transition disabled:opacity-40">
+                <svg class="w-5 h-5 mb-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path>
+                </svg>
+                <span class="text-[11px] font-medium">Очистить</span>
+            </button>
+
+            <button id="btn-camera" disabled class="flex flex-col items-center justify-center py-2.5 px-1 rounded-2xl bg-slate-800/80 border border-slate-700/70 text-slate-200 active:scale-95 transition disabled:opacity-40">
+                <svg class="w-5 h-5 mb-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z"></path>
+                </svg>
+                <span class="text-[11px] font-medium">Камера</span>
+            </button>
+        </div>
+    </nav>
+
+    <!-- Модальное окно запуска -->
+    <div id="welcome-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#070b14]/92 backdrop-blur-lg">
+        <div class="glass w-full max-w-sm rounded-3xl p-6 border border-slate-700/60 shadow-2xl relative overflow-hidden">
+            <div class="absolute -top-20 -right-20 w-40 h-40 bg-sky-500/20 rounded-full blur-3xl pointer-events-none"></div>
+            <div class="absolute -bottom-20 -left-20 w-40 h-40 bg-rose-500/20 rounded-full blur-3xl pointer-events-none"></div>
+
+            <div class="relative z-10 text-center">
+                <div class="w-16 h-16 mx-auto mb-4 rounded-2xl bg-gradient-to-br from-sky-500 to-indigo-600 flex items-center justify-center shadow-lg shadow-sky-500/30">
+                    <svg class="w-9 h-9 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"></path>
+                    </svg>
+                </div>
+
+                <h1 class="text-2xl font-bold text-white mb-1.5">EyeTrack Mobile</h1>
+                <p class="text-xs text-slate-400 leading-relaxed mb-5">
+                    Трекер движения глаз для телефона на базе <span class="text-sky-400 font-medium">MediaPipe</span> (работает без WebGazer.js, оптимизирован для iOS Safari и Android Chrome).
+                </p>
+
+                <div class="bg-slate-900/75 rounded-2xl p-3.5 text-left text-[11px] text-slate-300 space-y-2 mb-5 border border-slate-800">
+                    <div class="flex items-start gap-2">
+                        <span class="text-sky-400">●</span>
+                        <span><strong>Фронтальная камера:</strong> обработка идёт прямо на телефоне, видео никуда не отправляется.</span>
+                    </div>
+                    <div class="flex items-start gap-2">
+                        <span class="text-purple-400">●</span>
+                        <span><strong>Калибровка (5 точек):</strong> нажмите на каждую точку, глядя прямо на неё.</span>
+                    </div>
+                    <div class="flex items-start gap-2">
+                        <span class="text-rose-400">●</span>
+                        <span><strong>Совет для iPhone:</strong> держите телефон ровно и при хорошем освещении лица.</span>
+                    </div>
+                </div>
+
+                <div id="error-box" class="hidden mb-4 p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs text-left leading-relaxed"></div>
+
+                <button id="btn-start-camera" class="w-full py-3.5 px-5 rounded-2xl bg-gradient-to-r from-sky-500 to-indigo-600 text-white font-semibold text-sm shadow-lg shadow-sky-500/25 active:scale-[0.98] transition flex items-center justify-center gap-2">
+                    <span id="start-btn-text">Включить фронтальную камеру</span>
+                    <svg id="start-spinner" class="w-4 h-4 animate-spin hidden" fill="none" viewBox="0 0 24 24">
+                        <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                        <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
+                    </svg>
+                </button>
+
+                <button id="btn-start-demo" class="w-full mt-2.5 py-3 px-5 rounded-2xl bg-slate-800/80 hover:bg-slate-800 border border-slate-700/70 text-slate-200 font-medium text-xs active:scale-[0.98] transition">
+                    Демо-режим (касание пальцем без камеры)
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Всплывающие уведомления (Toast) -->
+    <div id="toast-container" class="fixed left-1/2 -translate-x-1/2 z-[80] flex flex-col gap-2 pointer-events-none w-[90vw] max-w-sm" style="top: calc(var(--sat) + 64px);"></div>
+
+    <script type="module">
+        // ============================================================
+        // СОСТОЯНИЕ ПРИЛОЖЕНИЯ
+        // ============================================================
+        const state = {
+            mode: 'idle', // 'idle' | 'camera' | 'demo'
+            isCalibrating: false,
+            showHeatmap: false,
+            showCameraPip: true,
+            isPipCollapsed: false,
+            faceLandmarker: null,
+            lastVideoTime: -1,
+            stream: null,
+            // Сглаженные координаты взгляда на экране
+            smoothX: window.innerWidth / 2,
+            smoothY: window.innerHeight / 2,
+            smoothing: 0.22,
+            // Последний нормализованный вектор зрачков (для калибровки)
+            latestFeatures: null, // [rx, ry, headX, headY]
+            // Данные калибровки
+            calibrationSamples: [],
+            modelX: null,
+            modelY: null,
+            // След взгляда
+            trail: [],
+            maxTrail: 16
+        };
+
+        // Элементы DOM
+        const welcomeModal = document.getElementById('welcome-modal');
+        const btnStartCamera = document.getElementById('btn-start-camera');
+        const btnStartDemo = document.getElementById('btn-start-demo');
+        const startBtnText = document.getElementById('start-btn-text');
+        const startSpinner = document.getElementById('start-spinner');
+        const errorBox = document.getElementById('error-box');
+
+        const statusDot = document.getElementById('status-dot');
+        const statusText = document.getElementById('status-text');
+        const coordsText = document.getElementById('coords-text');
+
+        const gazeDot = document.getElementById('gaze-dot');
+        const heatmapCanvas = document.getElementById('heatmap-canvas');
+        const heatmapCtx = heatmapCanvas.getContext('2d');
+        const trailCanvas = document.getElementById('trail-canvas');
+        const trailCtx = trailCanvas.getContext('2d');
+
+        const cameraPip = document.getElementById('camera-pip');
+        const videoEl = document.getElementById('video-feed');
+        const faceCanvas = document.getElementById('face-canvas');
+        const faceCtx = faceCanvas.getContext('2d');
+        const pipCollapsedIcon = document.getElementById('pip-collapsed-icon');
+        const pipLabel = document.getElementById('pip-label');
+
+        const calOverlay = document.getElementById('calibration-overlay');
+        const calPointsContainer = document.getElementById('calibration-points');
+        const calStepBadge = document.getElementById('cal-step-badge');
+        const calInstruction = document.getElementById('cal-instruction');
+        const btnSkipCal = document.getElementById('btn-skip-cal');
+
+        const btnCalibrate = document.getElementById('btn-calibrate');
+        const btnHeatmap = document.getElementById('btn-heatmap');
+        const btnClear = document.getElementById('btn-clear');
+        const btnCamera = document.getElementById('btn-camera');
+
+        // ============================================================
+        // УТИЛИТЫ
+        // ============================================================
+        function showToast(msg, type = 'info') {
+            const container = document.getElementById('toast-container');
+            const el = document.createElement('div');
+            const styles = {
+                info: 'bg-slate-900/95 border-sky-500/40 text-sky-200',
+                success: 'bg-slate-900/95 border-emerald-500/40 text-emerald-200',
+                error: 'bg-slate-900/95 border-rose-500/40 text-rose-200'
+            };
+            el.className = `px-4 py-2.5 rounded-2xl border text-xs font-medium text-center shadow-xl transition-all duration-300 opacity-0 -translate-y-2 ${styles[type] || styles.info}`;
+            el.textContent = msg;
+            container.appendChild(el);
+            requestAnimationFrame(() => el.classList.remove('opacity-0', '-translate-y-2'));
+            setTimeout(() => {
+                el.classList.add('opacity-0', '-translate-y-2');
+                setTimeout(() => el.remove(), 300);
+            }, 3000);
+        }
+
+        function setStatus(label, colorClass) {
+            statusText.textContent = label;
+            statusDot.className = `w-2.5 h-2.5 rounded-full shrink-0 ${colorClass}`;
+        }
+
+        function enableToolbar() {
+            btnCalibrate.disabled = state.mode !== 'camera';
+            btnHeatmap.disabled = false;
+            btnClear.disabled = false;
+            btnCamera.disabled = state.mode !== 'camera';
+        }
+
+        function resizeCanvases() {
+            const dpr = Math.min(window.devicePixelRatio || 1, 2);
+            const w = window.innerWidth;
+            const h = window.innerHeight;
+
+            trailCanvas.width = w * dpr;
+            trailCanvas.height = h * dpr;
+            trailCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+            heatmapCanvas.width = w;
+            heatmapCanvas.height = h;
+        }
+        window.addEventListener('resize', resizeCanvases);
+        resizeCanvases();
+
+        // ============================================================
+        // МАТЕМАТИКА КАЛИБРОВКИ (Гребневая линейная регрессия)
+        // ============================================================
+        function solveLinearSystem(A, b) {
+            const n = b.length;
+            const M = A.map((row, i) => [...row, b[i]]);
+            for (let i = 0; i < n; i++) {
+                let maxRow = i;
+                for (let k = i + 1; k < n; k++) {
+                    if (Math.abs(M[k][i]) > Math.abs(M[maxRow][i])) maxRow = k;
+                }
+                [M[i], M[maxRow]] = [M[maxRow], M[i]];
+                if (Math.abs(M[i][i]) < 1e-10) continue;
+                for (let k = i + 1; k < n; k++) {
+                    const factor = M[k][i] / M[i][i];
+                    for (let j = i; j <= n; j++) M[k][j] -= factor * M[i][j];
+                }
+            }
+            const x = new Array(n).fill(0);
+            for (let i = n - 1; i >= 0; i--) {
+                let sum = M[i][n];
+                for (let j = i + 1; j < n; j++) sum -= M[i][j] * x[j];
+                x[i] = Math.abs(M[i][i]) > 1e-10 ? sum / M[i][i] : 0;
+            }
+            return x;
+        }
+
+        function fitRidgeRegression(samples, targetKey) {
+            const dim = samples[0].features.length + 1; // +1 для свободного члена (bias)
+            const lambda = 0.002;
+            const XtX = Array.from({ length: dim }, () => new Array(dim).fill(0));
+            const Xty = new Array(dim).fill(0);
+
+            for (const s of samples) {
+                const x = [...s.features, 1];
+                const y = s[targetKey];
+                for (let i = 0; i < dim; i++) {
+                    Xty[i] += x[i] * y;
+                    for (let j = 0; j < dim; j++) {
+                        XtX[i][j] += x[i] * x[j];
+                    }
+                }
+            }
+            for (let i = 0; i < dim - 1; i++) XtX[i][i] += lambda;
+            return solveLinearSystem(XtX, Xty);
+        }
+
+        function predict(weights, features) {
+            let sum = weights[weights.length - 1];
+            for (let i = 0; i < features.length; i++) sum += weights[i] * features[i];
+            return sum;
+        }
+
+        // ============================================================
+        // ИЗВЛЕЧЕНИЕ ПРИЗНАКОВ ЗРАЧКОВ И ГОЛОВЫ ИЗ MEDIAPIPE
+        // ============================================================
+        function extractEyeFeatures(landmarks) {
+            // Контуры глаз и центры зрачков (MediaPipe Face Landmarker 478 точек)
+            const leftIris = landmarks[468];
+            const rightIris = landmarks[473];
+            const leftInner = landmarks[133];
+            const leftOuter = landmarks[33];
+            const leftTop = landmarks[159];
+            const leftBottom = landmarks[145];
+
+            const rightInner = landmarks[362];
+            const rightOuter = landmarks[263];
+            const rightTop = landmarks[386];
+            const rightBottom = landmarks[374];
+
+            if (!leftIris || !rightIris) return null;
+
+            const lWidth = Math.max(Math.abs(leftInner.x - leftOuter.x), 1e-4);
+            const lHeight = Math.max(Math.abs(leftBottom.y - leftTop.y), 1e-4);
+            const rWidth = Math.max(Math.abs(rightOuter.x - rightInner.x), 1e-4);
+            const rHeight = Math.max(Math.abs(rightBottom.y - rightTop.y), 1e-4);
+
+            // Относительное положение зрачка внутри глаза (зеркалируем по X)
+            const lx = 1 - (leftIris.x - Math.min(leftOuter.x, leftInner.x)) / lWidth;
+            const ly = (leftIris.y - Math.min(leftTop.y, leftBottom.y)) / lHeight;
+            const rx = 1 - (rightIris.x - Math.min(rightInner.x, rightOuter.x)) / rWidth;
+            const ry = (rightIris.y - Math.min(rightTop.y, rightBottom.y)) / rHeight;
+
+            const avgEyeX = (lx + rx) / 2;
+            const avgEyeY = (ly + ry) / 2;
+
+            // Положение головы (нос) для компенсации наклонов
+            const nose = landmarks[1];
+            const headX = 1 - nose.x;
+            const headY = nose.y;
+
+            return [avgEyeX, avgEyeY, headX, headY];
+        }
+
+        function drawFaceOverlay(landmarks) {
+            const w = faceCanvas.width;
+            const h = faceCanvas.height;
+            faceCtx.clearRect(0, 0, w, h);
+
+            // Рисуем центры зрачков
+            const irisIndices = [468, 473];
+            faceCtx.fillStyle = '#38bdf8';
+            for (const idx of irisIndices) {
+                const pt = landmarks[idx];
+                if (!pt) continue;
+                faceCtx.beginPath();
+                faceCtx.arc(pt.x * w, pt.y * h, 4.5, 0, Math.PI * 2);
+                faceCtx.fill();
+            }
+
+            // Рисуем тонкие контуры глаз
+            const leftEye = [33, 160, 158, 133, 153, 144];
+            const rightEye = [362, 385, 387, 263, 373, 380];
+            faceCtx.strokeStyle = 'rgba(244, 63, 94, 0.85)';
+            faceCtx.lineWidth = 1.5;
+
+            [leftEye, rightEye].forEach(loop => {
+                faceCtx.beginPath();
+                loop.forEach((idx, i) => {
+                    const p = landmarks[idx];
+                    if (i === 0) faceCtx.moveTo(p.x * w, p.y * h);
+                    else faceCtx.lineTo(p.x * w, p.y * h);
+                });
+                faceCtx.closePath();
+                faceCtx.stroke();
+            });
+        }
+
+        // ============================================================
+        // ЗАПУСК ФРОНТАЛЬНОЙ КАМЕРЫ И MEDIAPIPE
+        // ============================================================
+        async function startCameraMode() {
+            errorBox.classList.add('hidden');
+            startBtnText.textContent = 'Загрузка модели...';
+            startSpinner.classList.remove('hidden');
+            btnStartCamera.disabled = true;
+
+            try {
+                if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                    throw new Error('Браузер не поддерживает доступ к камере. Откройте страницу в Safari (iOS) или Chrome (Android) по HTTPS.');
+                }
+
+                // 1. Запрашиваем фронтальную камеру телефона
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: {
+                        facingMode: 'user',
+                        width: { ideal: 640 },
+                        height: { ideal: 480 }
+                    },
+                    audio: false
+                });
+
+                state.stream = stream;
+                videoEl.srcObject = stream;
+                videoEl.setAttribute('playsinline', '');
+                videoEl.setAttribute('muted', '');
+                videoEl.setAttribute('autoplay', '');
+                await videoEl.play();
+
+                faceCanvas.width = videoEl.videoWidth || 640;
+                faceCanvas.height = videoEl.videoHeight || 480;
+
+                // 2. Динамически подключаем MediaPipe Face Landmarker
+                const vision = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+                const filesetResolver = await vision.FilesetResolver.forVisionTasks(
+                    'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'
+                );
+
+                state.faceLandmarker = await vision.FaceLandmarker.createFromOptions(filesetResolver, {
+                    baseOptions: {
+                        modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
+                        delegate: 'GPU'
+                    },
+                    runningMode: 'VIDEO',
+                    numFaces: 1,
+                    outputFaceBlendshapes: false,
+                    outputFacialTransformationMatrixes: false
+                });
+
+                state.mode = 'camera';
+                welcomeModal.classList.add('hidden');
+                cameraPip.classList.remove('hidden-pip');
+                enableToolbar();
+                showToast('Камера готова! Начнём калибровку.', 'success');
+
+                requestAnimationFrame(renderLoop);
+                startCalibration();
+
+            } catch (err) {
+                console.error(err);
+                let msg = err.message || 'Ошибка запуска камеры.';
+                if (err.name === 'NotAllowedError') {
+                    msg = 'Доступ к камере запрещён. Откройте Настройки → Safari → Камера → «Разрешить», либо откройте ссылку в обычном Safari/Chrome (не внутри Telegram).';
+                } else if (err.name === 'NotFoundError') {
+                    msg = 'Фронтальная камера не найдена на этом устройстве.';
+                }
+                errorBox.textContent = msg;
+                errorBox.classList.remove('hidden');
+                startBtnText.textContent = 'Попробовать снова';
+                startSpinner.classList.add('hidden');
+                btnStartCamera.disabled = false;
+            }
+        }
+
+        // ============================================================
+        // ДЕМО-РЕЖИМ (БЕЗ КАМЕРЫ — УПРАВЛЕНИЕ КАСАНИЕМ)
+        // ============================================================
+        function startDemoMode() {
+            state.mode = 'demo';
+            welcomeModal.classList.add('hidden');
+            enableToolbar();
+            setStatus('Демо-режим', 'bg-purple-400 animate-pulse');
+            gazeDot.style.opacity = '1';
+            showToast('Водите пальцем по экрану, чтобы проверить маркер и тепловую карту', 'info');
+
+            const handlePointer = (e) => {
+                if (state.mode !== 'demo') return;
+                const pt = e.touches ? e.touches[0] : e;
+                if (!pt) return;
+                updateGazePoint(pt.clientX, pt.clientY);
+            };
+            window.addEventListener('touchmove', handlePointer, { passive: true });
+            window.addEventListener('touchstart', handlePointer, { passive: true });
+            window.addEventListener('mousemove', handlePointer);
+
+            requestAnimationFrame(renderLoop);
+        }
+
+        // ============================================================
+        // ОБНОВЛЕНИЕ КООРДИНАТ ВЗГЛЯДА И ТЕПЛОВОЙ КАРТЫ
+        // ============================================================
+        function updateGazePoint(rawX, rawY) {
+            const clampedX = Math.max(0, Math.min(window.innerWidth, rawX));
+            const clampedY = Math.max(0, Math.min(window.innerHeight, rawY));
+
+            state.smoothX += (clampedX - state.smoothX) * state.smoothing;
+            state.smoothY += (clampedY - state.smoothY) * state.smoothing;
+
+            gazeDot.style.left = `${state.smoothX}px`;
+            gazeDot.style.top = `${state.smoothY}px`;
+            gazeDot.style.opacity = state.isCalibrating ? '0' : '1';
+
+            coordsText.textContent = `X: ${Math.round(state.smoothX)} Y: ${Math.round(state.smoothY)}`;
+
+            state.trail.push({ x: state.smoothX, y: state.smoothY });
+            if (state.trail.length > state.maxTrail) state.trail.shift();
+
+            if (state.showHeatmap && !state.isCalibrating) {
+                const grad = heatmapCtx.createRadialGradient(state.smoothX, state.smoothY, 2, state.smoothX, state.smoothY, 36);
+                grad.addColorStop(0, 'rgba(244, 63, 94, 0.12)');
+                grad.addColorStop(0.5, 'rgba(251, 146, 60, 0.06)');
+                grad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+                heatmapCtx.fillStyle = grad;
+                heatmapCtx.beginPath();
+                heatmapCtx.arc(state.smoothX, state.smoothY, 36, 0, Math.PI * 2);
+                heatmapCtx.fill();
+            }
+        }
+
+        // ============================================================
+        // ГЛАВНЫЙ ЦИКЛ ОБРАБОТКИ КАДРОВ
+        // ============================================================
+        function renderLoop() {
+            // 1. Детекция лица и зрачков через MediaPipe
+            if (state.mode === 'camera' && state.faceLandmarker && videoEl.readyState >= 2) {
+                const now = performance.now();
+                if (videoEl.currentTime !== state.lastVideoTime) {
+                    state.lastVideoTime = videoEl.currentTime;
+                    const results = state.faceLandmarker.detectForVideo(videoEl, now);
+
+                    if (results.faceLandmarks && results.faceLandmarks.length > 0) {
+                        const landmarks = results.faceLandmarks[0];
+                        drawFaceOverlay(landmarks);
+                        const features = extractEyeFeatures(landmarks);
+                        state.latestFeatures = features;
+
+                        if (!state.isCalibrating && features) {
+                            let targetX, targetY;
+                            if (state.modelX && state.modelY) {
+                                targetX = predict(state.modelX, features);
+                                targetY = predict(state.modelY, features);
+                            } else {
+                                // Базовое отображение до калибровки
+                                targetX = (features[0] - 0.3) / 0.4 * window.innerWidth;
+                                targetY = (features[1] - 0.3) / 0.4 * window.innerHeight;
+                            }
+                            updateGazePoint(targetX, targetY);
+                        }
+                    } else {
+                        faceCtx.clearRect(0, 0, faceCanvas.width, faceCanvas.height);
+                    }
+                }
+            }
+
+            // 2. Отрисовка плавного следа
+            const w = window.innerWidth;
+            const h = window.innerHeight;
+            trailCtx.clearRect(0, 0, w, h);
+            if (!state.isCalibrating && state.trail.length > 1) {
+                for (let i = 0; i < state.trail.length - 1; i++) {
+                    const p1 = state.trail[i];
+                    const p2 = state.trail[i + 1];
+                    const progress = i / state.trail.length;
+                    trailCtx.beginPath();
+                    trailCtx.moveTo(p1.x, p1.y);
+                    trailCtx.lineTo(p2.x, p2.y);
+                    trailCtx.strokeStyle = `rgba(244, 63, 94, ${progress * 0.5})`;
+                    trailCtx.lineWidth = progress * 6;
+                    trailCtx.lineCap = 'round';
+                    trailCtx.stroke();
+                }
+            }
+
+            requestAnimationFrame(renderLoop);
+        }
+
+        // ============================================================
+        // КАЛИБРОВКА ПОД ЭКРАН ТЕЛЕФОНА (5 ТОЧЕК)
+        // ============================================================
+        function startCalibration() {
+            state.isCalibrating = true;
+            state.calibrationSamples = [];
+            gazeDot.style.opacity = '0';
+            setStatus('Калибровка', 'bg-sky-400 animate-pulse');
+            calOverlay.classList.remove('hidden');
+
+            // 5 точек: центр и 4 угла с отступами от краёв экрана
+            const points = [
+                { x: 0.50, y: 0.50, label: 'Центр' },
+                { x: 0.14, y: 0.18, label: 'Верх-лево' },
+                { x: 0.86, y: 0.18, label: 'Верх-право' },
+                { x: 0.14, y: 0.80, label: 'Низ-лево' },
+                { x: 0.86, y: 0.80, label: 'Низ-право' }
+            ];
+
+            let currentIdx = 0;
+
+            function showPoint(idx) {
+                calPointsContainer.innerHTML = '';
+                const p = points[idx];
+                const px = p.x * window.innerWidth;
+                const py = p.y * window.innerHeight;
+
+                calStepBadge.textContent = `${idx + 1} / ${points.length}`;
+                calInstruction.textContent = `Смотрите на точку «${p.label}» и нажмите на неё`;
+
+                const btn = document.createElement('button');
+                btn.className = 'cal-btn w-16 h-16 rounded-full bg-sky-500 border-4 border-white text-white font-bold text-lg shadow-2xl flex items-center justify-center';
+                btn.style.left = `${px}px`;
+                btn.style.top = `${py}px`;
+                btn.textContent = idx + 1;
+
+                const onTap = (e) => {
+                    e.preventDefault();
+                    if (!state.latestFeatures) {
+                        showToast('Лицо не видно! Направьте камеру на лицо и нажмите снова.', 'error');
+                        return;
+                    }
+                    // Сохраняем текущий вектор признаков зрачков и координаты точки экрана
+                    state.calibrationSamples.push({
+                        features: [...state.latestFeatures],
+                        x: px,
+                        y: py
+                    });
+
+                    currentIdx++;
+                    if (currentIdx < points.length) {
+                        showPoint(currentIdx);
+                    } else {
+                        // Обучаем модель
+                        state.modelX = fitRidgeRegression(state.calibrationSamples, 'x');
+                        state.modelY = fitRidgeRegression(state.calibrationSamples, 'y');
+                        finishCalibration(true);
+                    }
+                };
+
+                btn.addEventListener('click', onTap);
+                calPointsContainer.appendChild(btn);
+            }
+
+            showPoint(0);
+        }
+
+        function finishCalibration(success) {
+            state.isCalibrating = false;
+            calOverlay.classList.add('hidden');
+            setStatus('Слежение активно', 'bg-emerald-400 animate-pulse');
+            showToast(
+                success ? 'Калибровка завершена! Взгляд отслеживается.' : 'Калибровка пропущена — точность будет примерной.',
+                success ? 'success' : 'info'
+            );
+        }
+
+        // ============================================================
+        // ОБРАБОТЧИКИ КНОПОК
+        // ============================================================
+        btnStartCamera.addEventListener('click', startCameraMode);
+        btnStartDemo.addEventListener('click', startDemoMode);
+        btnSkipCal.addEventListener('click', () => finishCalibration(false));
+        btnCalibrate.addEventListener('click', () => {
+            if (state.mode === 'camera') startCalibration();
+        });
+
+        btnHeatmap.addEventListener('click', () => {
+            state.showHeatmap = !state.showHeatmap;
+            heatmapCanvas.classList.toggle('opacity-0', !state.showHeatmap);
+            heatmapCanvas.classList.toggle('opacity-100', state.showHeatmap);
+            btnHeatmap.classList.toggle('bg-orange-500/25', state.showHeatmap);
+            btnHeatmap.classList.toggle('border-orange-500/40', state.showHeatmap);
+            btnHeatmap.classList.toggle('text-orange-300', state.showHeatmap);
+            showToast(state.showHeatmap ? 'Тепловая карта включена' : 'Тепловая карта скрыта', 'info');
+        });
+
+        btnClear.addEventListener('click', () => {
+            heatmapCtx.clearRect(0, 0, heatmapCanvas.width, heatmapCanvas.height);
+            state.trail = [];
+            showToast('Тепловая карта очищена', 'info');
+        });
+
+        btnCamera.addEventListener('click', () => {
+            state.showCameraPip = !state.showCameraPip;
+            cameraPip.classList.toggle('hidden-pip', !state.showCameraPip);
+        });
+
+        cameraPip.addEventListener('click', () => {
+            state.isPipCollapsed = !state.isPipCollapsed;
+            cameraPip.classList.toggle('collapsed', state.isPipCollapsed);
+            pipCollapsedIcon.classList.toggle('hidden', !state.isPipCollapsed);
+            pipLabel.classList.toggle('hidden', state.isPipCollapsed);
+        });
+    </script>
+</body>
+</html>
